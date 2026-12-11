@@ -472,7 +472,7 @@ class CommandLine(SupportedMac):
         self.assertIn("Then: shuteye confirm", result.stdout)
         state = self.state()
         self.assertNotIn("restore", state)
-        self.assertTrue(state["trial"]["Mac17,14"]["passed"])
+        self.assertTrue(state["trial"][THIS_MODEL]["passed"])
 
     def test_trial_reports_when_the_applied_value_follows(self):
         self.set_value("ffff", key="LS0P")
@@ -525,7 +525,7 @@ class CommandLine(SupportedMac):
         moved = self.cli("trial", "--recheck")
         self.assertEqual(moved.returncode, 3)
         self.assertIn("LS0C reads 8080, not ffff as after the trial", moved.stderr)
-        self.assertFalse(self.state()["trial"]["Mac17,14"]["passed"])
+        self.assertFalse(self.state()["trial"][THIS_MODEL]["passed"])
 
     def test_trial_passes_once_the_applied_value_comes_back_within_the_wait(self):
         self.start_helper(MSM_FAKE_SMC_MIRROR="LS0CLS0P")
@@ -541,7 +541,7 @@ class CommandLine(SupportedMac):
         self.assertEqual(trial.returncode, 0, out + err)
         self.assertRegex(out, r"LS0P after the restore: 0\.0 s ffff, [0-9.]+ s 434f \(back to 434f\)")
         self.assertIn("Then: shuteye confirm", out)
-        self.assertTrue(self.state()["trial"]["Mac17,14"]["passed"])
+        self.assertTrue(self.state()["trial"][THIS_MODEL]["passed"])
 
     def test_mismatched_restore_fails_and_restore_still_works(self):
         self.start_helper(MSM_FAKE_SMC_FREEZE_AFTER="3")  # the controller ignores the fourth write: stuck off
@@ -551,7 +551,7 @@ class CommandLine(SupportedMac):
         self.assertNotIn("Then: shuteye confirm", result.stdout)
         self.assertEqual(self.value(), "0000")
         self.assertEqual(self.state()["restore"]["raw"], "ffff")
-        self.assertFalse(self.state()["trial"]["Mac17,14"]["passed"])
+        self.assertFalse(self.state()["trial"][THIS_MODEL]["passed"])
         confirm = self.cli("confirm")
         self.assertEqual(confirm.returncode, 3)
         self.assertIn("no passed trial", confirm.stderr)
