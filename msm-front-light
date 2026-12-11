@@ -1,0 +1,1866 @@
+#!/usr/bin/python3 -I
+"""shuteye (msm-front-light inside): switch off or dim the white front status light of a Mac Studio or Mac mini.
+
+  shuteye status [--json]              the saved setting, what the light reads now, and the setup state
+  shuteye on | off                     full brightness | off
+  shuteye dim [1-100]                  dimmed; without a number the saved dim level (30 to start)
+  shuteye night on|off [--from HH:MM --to HH:MM]
+                                       off at night, 20:00 to 07:00 unless given
+  shuteye apply                        bring the light to the saved setting now, if it differs
+  shuteye watch                        always on: apply every 30 s and right after a wake (run by the watcher);
+                                       stops writing after 3 rounds in a row that needed a write, or when the
+                                       light reads back other than written, until a setting is chosen again
+  shuteye watcher on|off               register or remove the watcher, a LaunchAgent that runs `watch` from login
+  shuteye trial [--recheck]            the first write test on a Mac, before confirm: off 3 s, back, off 3 s, back,
+                                       then the exact old value; Ctrl-C, SIGTERM and SIGHUP restore first.
+                                       --recheck only reads: a trial whose applied value (LS0P) was not back
+                                       within 15 s passes once it is
+  shuteye restore                      put the light back to the value the trial recorded, or full; always works
+  shuteye confirm [--remove]           record that the trial visibly changed the front light (needs a passed trial)
+  shuteye doctor                       check every part; changes nothing
+  shuteye install [--via-terminal]
+                                       only from a clean git checkout: copies every file in sources.sha256 into a
+                                       private folder and refuses unless each one matches, builds from those
+                                       copies, compares the helper with the reference build (helper.sha256; another
+                                       compiler is named, not refused), then the system's own admin prompt;
+                                       --via-terminal: from SSH, run it in Terminal on the Mac's own screen
+  shuteye uninstall [--anyway]         stop the watcher, put the light back and check it, then the admin prompt
+                                       removes the helper; --anyway removes it even if the light could not be put back;
+                                       when it stops before removing, the watcher is registered again
+  --dry-run                            say what would be written or run; never talks to the helper
+
+Only models in models.inc are touched; any other Mac is refused. Writes go through the root helper
+msm-front-light-helper over /var/run/msm-front-light.sock; reads go through msm-front-light-read, which
+needs no root and cannot write. This CLI writes only `trial` and `restore` before `confirm`; the helper itself
+does not know about confirm (see SECURITY.md).
+Keep this file Python 3.9-compatible: the watcher runs it with /usr/bin/python3.
+"""
+import argparse
+import contextlib
+import ctypes
+import datetime as dt
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+STATE_DIR = Path(os.environ.get("MSM_FRONT_LIGHT_STATE_DIR", HOME / "Library/Application Support/msm-front-light"))
+STATE_FILE = STATE_DIR / "state.json"
+WATCH_FILE = STATE_DIR / "watch.json"
+LOG_FILE = Path(os.environ.get("MSM_FRONT_LIGHT_LOG", HOME / "Library/Logs/msm-front-light.log"))
+INSTALLED_SOCKET = "/var/run/msm-front-light.sock"
+SOCKET = os.environ.get("MSM_FRONT_LIGHT_SOCKET", INSTALLED_SOCKET)
+INSTALLED_READER = HOME / ".local/bin/msm-front-light-read"
+INSTALLED_CLI = HOME / ".local/bin/shuteye"
+INSTALLED_HELPER = "/Library/PrivilegedHelperTools/msm-front-light-helper"
+HELPER_BIN = Path(os.environ.get("MSM_FRONT_LIGHT_HELPER_BIN", INSTALLED_HELPER))
+HELPER_LABEL = "msm.front-light-helper"
+HELPER_PLIST = Path(f"/Library/LaunchDaemons/{HELPER_LABEL}.plist")
+# The only variable the build, and the commands root runs, get from this tool.
+ROOT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+TEST_SWITCHES = "MSM_FRONT_LIGHT_"  # environment variables the tests use to point this tool at other files
+# What install-helper.sh recorded for the helper it installed; doctor and every normal write compare against it.
+HELPER_RECORD = Path(os.environ.get("MSM_FRONT_LIGHT_HELPER_RECORD", f"{HELPER_BIN}.sha256"))
+PIN_FILE = Path(os.environ.get("MSM_FRONT_LIGHT_PIN", HERE / "helper.sha256"))
+# Every file the build reads and both scripts root runs; install refuses unless each matches.
+SOURCES = "sources.sha256"
+REQUIRED_SOURCES = ("build.sh", "install-helper.sh", "uninstall-helper.sh")
+MODELS_FILE = HERE / "models.inc"
+WATCH_LABEL = "msm.front-light-watch"
+WATCH_TEMPLATE = HERE / "launchd" / f"{WATCH_LABEL}.plist"
+LAUNCH_AGENTS = Path(os.environ.get("MSM_FRONT_LIGHT_LAUNCH_AGENTS", HOME / "Library/LaunchAgents"))
+LAUNCHCTL = os.environ.get("MSM_FRONT_LIGHT_LAUNCHCTL", "/bin/launchctl")
+
+DEFAULT_STATE = {"mode": "on", "dim": 30, "night": {"enabled": False, "from": "20:00", "to": "07:00"},
+                 "confirmed": {}, "trial": {}}
+TRIAL_HOLD = float(os.environ.get("MSM_FRONT_LIGHT_TRIAL_HOLD", "3"))
+TRIAL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+SETTLE = float(os.environ.get("MSM_FRONT_LIGHT_SETTLE", "15"))  # s the applied value (LS0P) may take to come back
+WATCH_EVERY = 30
+WATCH_LIMIT = 3   # rounds in a row that needed a write before the watcher stops writing
+
+
+class Refused(Exception):
+    """A reason to stop that the user should read; exit code 3."""
+
+
+class Mismatch(Refused):
+    """The controller read back something other than what was written."""
+
+
+class WriteFailed(Refused):
+    """The light differed from the setting and the write did not go through (refused, no answer, other helper)."""
+
+
+# ---------------------------------------------------------------- table, levels, schedule (pure)
+
+ENTRY = re.compile(r'^\{"(?P<model>[^"]+)",\s*"(?P<name>[^"]+)",\s*"(?P<key>[^"]{4})",\s*"(?P<type>[^"]{4})",'
+                   r'\s*(?P<size>\d+),\s*0x(?P<attr>[0-9a-f]{2}),\s*(?P<max>\d+),\s*"(?P<applied>[^"]{4})"\},\s*$')
+ANSWER = re.compile(r"^(?P<status>ok|err) (?P<text>.+) key=(?P<key>.{4}) v=(?P<version>\d+)$")
+
+
+def load_table(path=MODELS_FILE):
+    """models.inc as {model: entry}; the same file the C programs compile in."""
+    table = {}
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("//"):
+            continue
+        match = ENTRY.match(line)
+        if not match:
+            raise ValueError(f"models.inc: cannot read {line!r}")
+        row = match.groupdict()
+        row["size"], row["max"], row["attr"] = int(row["size"]), int(row["max"]), int(row["attr"], 16)
+        if row["model"] in table:
+            raise ValueError(f"models.inc: {row['model']} twice")
+        table[row["model"]] = row
+    return table
+
+
+def load_version(path=HERE / "version.h"):
+    match = re.search(r"#define MSM_FRONT_LIGHT_VERSION (\d+)", Path(path).read_text())
+    if not match:
+        raise ValueError("version.h: no MSM_FRONT_LIGHT_VERSION")
+    return int(match.group(1))
+
+
+VERSION = load_version()
+
+
+def read_pin(path=None):
+    """The reference build's sha256 from helper.sha256 (shasum format)."""
+    try:
+        match = re.match(r"([0-9a-f]{64})\b", Path(path or PIN_FILE).read_text())
+    except OSError:
+        match = None
+    if not match:
+        raise Refused(f"no pinned helper hash in {path or PIN_FILE}")
+    return match.group(1)
+
+
+def reference_toolchain(path=None):
+    """The compiler, linker and SDK the reference build was made with: helper.sha256's «# reference build:» line,
+    or None when it is missing or does not name all three."""
+    try:
+        match = re.search(r"^# reference build: (.+)$", Path(path or PIN_FILE).read_text(), re.M)
+    except OSError:
+        match = None
+    line = match.group(1).strip() if match else ""
+    # Only a line that names compiler, linker and SDK, as toolchain() writes it, counts.
+    return line if re.fullmatch(r"Apple clang version \S+ \(clang-[0-9.]+\), ld-[0-9.]+, macOS SDK [0-9.]+", line) else None
+
+
+def sha256_of(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def read_sources(path):
+    """(sources.sha256 as {file name: sha256}, the sha256 of the list itself), in `shasum -a 256` format. Names are
+    plain file names in this folder. The list's own sha256 goes into the install record, so a helper built from
+    other sources is noticed after an update."""
+    path = Path(path)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise Refused(f"no {path}")
+    try:
+        lines = data.decode("ascii").splitlines()
+    except UnicodeDecodeError:
+        raise Refused(f"{path.name} is not a list of sha256 sums")
+    listed = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_][A-Za-z0-9._-]*)", line)
+        if not match or match.group(2) in listed:
+            raise Refused(f"{path.name}: cannot read {line!r}")
+        listed[match.group(2)] = match.group(1)
+    missing = [name for name in REQUIRED_SOURCES if name not in listed]
+    if missing:
+        raise Refused(f"{path.name} does not list {', '.join(missing)}")
+    return listed, hashlib.sha256(data).hexdigest()
+
+
+def checked_copies(here, into, outcome, names=None):
+    """Copies the files sources.sha256 lists (or only `names`) from `here` into the private folder `into`, hashing
+    exactly the bytes it writes, and refuses, naming the file, unless they match the list. The build compiles these
+    copies and root runs the copied script, so what was checked is what is used; a link is never followed.
+    Returns (how many files were checked, the sha256 of the list they were checked against). Refused first when
+    another account could change the clone, or this command line, which decides what root runs."""
+    refuse_shared_clone(here, outcome)
+    listed, manifest = read_sources(Path(here) / SOURCES)
+    for name in names or listed:
+        if name not in listed:
+            raise Refused(f"{SOURCES} does not list {name}; {outcome}")
+        try:
+            fd = os.open(Path(here) / name, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            raise Refused(f"{name} is listed in {SOURCES} but missing or a link; {outcome}")
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise Refused(f"{name} is listed in {SOURCES} but not a plain file; {outcome}")
+            data = source.read()
+        got = hashlib.sha256(data).hexdigest()
+        if got != listed[name]:
+            raise Refused(f"{name} is not the reviewed file: its sha256 is {got}, {SOURCES} lists {listed[name]}; "
+                          f"{outcome}")
+        fd = os.open(Path(into) / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as copy:
+            copy.write(data)
+    return len(names or listed), manifest
+
+
+def read_record():
+    """(helper sha256, sources.sha256's sha256) as install-helper.sh recorded them, or None for an install made before
+    installs were recorded. Read without following a link; anything but a plain file in the record's format is
+    refused, never taken for a missing record."""
+    try:
+        fd = os.open(HELPER_RECORD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Refused(f"cannot read the install record {HELPER_RECORD}: {error}; reinstall (shuteye install)")
+    try:
+        data = os.read(fd, 4096) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+    finally:
+        os.close(fd)
+    match = re.fullmatch(rb"([0-9a-f]{64})  msm-front-light-helper\n([0-9a-f]{64})  sources\.sha256\n?", data)
+    if not match:
+        raise Refused(f"{HELPER_RECORD} is not an install record; reinstall (shuteye install)")
+    return match.group(1).decode(), match.group(2).decode()
+
+
+def helper_job(uid):
+    """The launchd job install-helper.sh writes for `uid`, byte for byte (a test holds the two together)."""
+    lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+             '<plist version="1.0">', '<dict>',
+             '\t<key>Label</key>', f'\t<string>{HELPER_LABEL}</string>',
+             '\t<key>ProgramArguments</key>', '\t<array>',
+             f'\t\t<string>{INSTALLED_HELPER}</string>', '\t\t<string>--allow-uid</string>', f'\t\t<string>{uid}</string>',
+             '\t</array>',
+             '\t<key>Sockets</key>', '\t<dict>', '\t\t<key>Listener</key>', '\t\t<dict>',
+             '\t\t\t<key>SockPathName</key>', f'\t\t\t<string>{INSTALLED_SOCKET}</string>',
+             '\t\t\t<key>SockPathOwner</key>', f'\t\t\t<integer>{uid}</integer>',
+             '\t\t\t<key>SockPathGroup</key>', '\t\t\t<integer>0</integer>',
+             '\t\t\t<key>SockPathMode</key>', '\t\t\t<integer>384</integer>',
+             '\t\t</dict>', '\t</dict>',
+             '\t<key>ProcessType</key>', '\t<string>Background</string>',
+             '</dict>', '</plist>']
+    return ("\n".join(lines) + "\n").encode()
+
+
+def read_job():
+    """The installed launchd job's bytes, read without following a link; None when it is not a plain file."""
+    try:
+        fd = os.open(HELPER_PLIST, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        return os.read(fd, 65536) if stat.S_ISREG(os.fstat(fd).st_mode) else None
+    finally:
+        os.close(fd)
+
+
+def percent_to_level(percent, top=255):
+    """0-100 % to a controller level. Squared, so 50 % looks about half as bright; any light at all is at least 1."""
+    if not 0 <= percent <= 100:
+        raise Refused("a brightness is 0 to 100")
+    if percent == 0:
+        return 0
+    return max(1, round(top * (percent / 100) ** 2))
+
+
+def level_to_percent(level, top=255):
+    return round(100 * (level / top) ** 0.5) if level > 0 else 0
+
+
+def two(level):
+    """The raw value the helper writes for a level: two equal bytes."""
+    return f"{level:02x}{level:02x}"
+
+
+def parse_clock(text):
+    match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text or "")
+    if not match:
+        raise Refused(f"not a time: {text!r} (use HH:MM)")
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def in_night(night, now_minutes):
+    if not night.get("enabled"):
+        return False
+    start, end = parse_clock(night["from"]), parse_clock(night["to"])
+    if start == end:
+        return False
+    if start < end:
+        return start <= now_minutes < end
+    return now_minutes >= start or now_minutes < end
+
+
+def wanted_level(state, now_minutes, top=255):
+    """The level the light should have now: the saved mode, and off during the night window when switched on."""
+    if in_night(state["night"], now_minutes):
+        return 0
+    mode = state["mode"]
+    if mode == "off":
+        return 0
+    if mode == "dim":
+        return percent_to_level(state["dim"], top)
+    return top
+
+
+def describe(state):
+    """«Dimmed to 30 %» / «On» / «Off», plus the night rule."""
+    text = {"on": "On", "off": "Off"}.get(state["mode"]) or f"Dimmed to {state['dim']}%"
+    night = state["night"]
+    if night.get("enabled"):
+        text += f" · off {night['from']} to {night['to']}"
+    return text
+
+
+# ---------------------------------------------------------------- state and log
+
+def load_state():
+    try:
+        saved = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    state = json.loads(json.dumps(DEFAULT_STATE))
+    if saved.get("mode") in ("on", "off", "dim"):
+        state["mode"] = saved["mode"]
+    if isinstance(saved.get("dim"), int) and 1 <= saved["dim"] <= 100:
+        state["dim"] = saved["dim"]
+    night = saved.get("night") or {}
+    state["night"]["enabled"] = bool(night.get("enabled", False))
+    for edge in ("from", "to"):
+        try:
+            parse_clock(night.get(edge))
+            state["night"][edge] = night[edge]
+        except Refused:
+            pass
+    for part in ("confirmed", "trial"):
+        if isinstance(saved.get(part), dict):
+            state[part] = saved[part]
+    marker = saved.get("restore")
+    if isinstance(marker, dict) and re.fullmatch(r"([0-9a-f]{2})\1", str(marker.get("raw", ""))):
+        state["restore"] = marker
+    return state
+
+
+def save_state(state):
+    """Only inside update_state, which holds the lock."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n")
+    os.replace(tmp, STATE_FILE)
+
+
+@contextlib.contextmanager
+def locked(name):
+    """An exclusive lock on a file in the state folder, held for the block."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / name, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def update_state(change):
+    """Read, change and save state.json under one lock, so a concurrent On, Dim, Off or night change is never
+    lost: `change(state)` edits the state as it is on disk now. Returns the saved state."""
+    with locked("state.lock"):
+        state = load_state()
+        change(state)
+        save_state(state)
+    return state
+
+
+def load_watch():
+    """The watcher's own record, kept apart from the setting so neither overwrites the other."""
+    try:
+        data = json.loads(WATCH_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_watch(data):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = WATCH_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data) + "\n")
+    os.replace(tmp, WATCH_FILE)
+
+
+def clear_watch_stop():
+    """Choosing a setting again lets a stopped watcher write again."""
+    if load_watch():
+        save_watch({})
+
+
+def log(text):
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LOG_FILE.open("a") as f:
+        f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+
+
+def now_minutes():
+    fixed = os.environ.get("MSM_FRONT_LIGHT_NOW")
+    if fixed:
+        return parse_clock(fixed)
+    now = dt.datetime.now()
+    return now.hour * 60 + now.minute
+
+
+def stamp():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- reader and helper
+
+def reader_path():
+    """The reader to run: the installed one, else the clone's own build, but only a real file in a real folder that
+    no other account can change (it runs as you, before any install check), run by the path that was checked."""
+    explicit = os.environ.get("MSM_FRONT_LIGHT_READER")
+    if explicit:
+        return explicit if Path(explicit).exists() else None
+    if INSTALLED_READER.exists():
+        return str(INSTALLED_READER)
+    built = HERE / "build/msm-front-light-read"  # HERE is resolved: no link above build/
+    try:
+        real = built.is_file() and not built.is_symlink() and not built.parent.is_symlink()
+    except OSError:
+        real = False
+    if real and not changeable_by_others(built) and not ignores_ownership(built):
+        return str(built)
+    return None
+
+
+def read_json(command):
+    path = reader_path()
+    if not path:
+        raise Refused("msm-front-light-read is not installed (shuteye install)")
+    out = subprocess.run([path, command], capture_output=True, text=True, timeout=10)
+    try:
+        data = json.loads(out.stdout)
+    except ValueError:
+        raise Refused(f"msm-front-light-read {command} failed: {out.stderr.strip() or out.returncode}")
+    return out.returncode, data
+
+
+def hw_model():
+    return subprocess.run(["/usr/sbin/sysctl", "-n", "hw.model"], capture_output=True, text=True).stdout.strip()
+
+
+def mac_from_table():
+    """This Mac's entry from hw.model and models.inc alone, without the reader."""
+    model = hw_model()
+    row = load_table().get(model)
+    if not row:
+        raise Refused(f"{model or 'this Mac'} is not in the model table; nothing was changed")
+    return row
+
+
+def this_mac(strict=True):
+    """This Mac's table entry. Strict: the reader must exist and agree with this tool's table and version.
+    Not strict (restore, uninstall): fall back to hw.model and the table when the reader is missing or older."""
+    try:
+        code, data = read_json("model")
+    except Refused:
+        if strict:
+            raise
+        return mac_from_table()
+    if not data.get("supported"):
+        raise Refused(f"{data.get('model') or 'this Mac'} is not in the model table; nothing was changed")
+    row = load_table().get(data["model"])
+    fields = {"key": "key", "type": "type", "size": "size", "attr": "attr", "max": "max", "applied_key": "applied"}
+    if not row or any(data.get(f) != row[r] for f, r in fields.items()) or data.get("version") != VERSION:
+        if strict:
+            raise Refused(f"the installed msm-front-light-read (version {data.get('version')}, key {data.get('key')}) "
+                          f"is not this tool's (version {VERSION}); run shuteye install")
+        return mac_from_table()
+    return row
+
+
+def read_light():
+    """{level, raw, applied} as the controller reports them now, read without root."""
+    code, data = read_json("get")
+    if code != 0 or "raw" not in data:
+        raise Refused(f"cannot read the front light (controller error {data.get('error')})")
+    return {"level": data["level"], "raw": data["raw"], "applied": data.get("applied")}
+
+
+def ask_helper(request):
+    """One request to the root helper; the whole answer line."""
+    data = b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.connect(SOCKET)
+            s.sendall(request.encode() + b"\n")
+            while b"\n" not in data and len(data) < 256:
+                chunk = s.recv(256)
+                if not chunk:
+                    break
+                data += chunk
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise Refused("the root helper is not installed (shuteye install)")
+    except OSError as error:
+        raise Refused(f"the root helper did not answer: {error}")
+    return data.decode(errors="replace").strip()
+
+
+def helper(request, mac, strict=True):
+    """The helper's answer text («ffff»). It must name this Mac's key, always, and this tool's version; not strict
+    (restore, uninstall) tolerates another version only, so the light can be put back by an older helper."""
+    answer = ask_helper(request)
+    match = ANSWER.match(answer)
+    if not match:
+        raise Refused(f"the root helper answered {answer or 'nothing'!r}, not as version {VERSION} does; "
+                      "reinstall (shuteye install)")
+    if match["key"] != mac["key"]:
+        raise Refused(f"the root helper is for key {match['key']}, this tool for key {mac['key']}; nothing "
+                      "written by this tool; reinstall (shuteye install)")
+    if int(match["version"]) != VERSION:
+        text = f"the root helper is version {match['version']}, this tool version {VERSION}"
+        if strict:
+            raise Refused(text + "; reinstall (shuteye install)")
+        print(f"note: {text}")
+    if match["status"] != "ok":
+        raise Refused(f"the root helper refused: {match['text']}")
+    return match["text"]
+
+
+def helper_installed():
+    return HELPER_PLIST.exists() or Path(SOCKET).exists()
+
+
+def installed_helper():
+    """(problem, what it is). No problem when the installed helper is the binary its install recorded, built from
+    the sources.sha256 this checkout has now, or, for an install made before installs were recorded, the reference
+    build in helper.sha256. So a helper file changed after the install, or one left from older sources after an
+    update, is caught, here and before every normal write. Root can change helper and record together; that is not."""
+    try:
+        digest = sha256_of(HELPER_BIN)
+    except OSError:
+        return f"no helper at {HELPER_BIN}", None
+    try:
+        recorded = read_record()
+        pinned = read_pin() if recorded is None else None
+    except Refused as error:
+        return str(error), None
+    if recorded is None:
+        if digest != pinned:
+            return (f"the installed helper ({digest[:16]}) is not the reference build ({pinned[:16]}) and has no "
+                    "install record; reinstall (shuteye install)"), None
+        return None, f"the installed helper is the reference build ({digest[:16]}), installed before installs were recorded"
+    recorded, built_from = recorded
+    if digest != recorded:
+        return (f"the installed helper ({digest[:16]}) is not the one its install recorded ({recorded[:16]}); it "
+                "was replaced after the install; reinstall (shuteye install)"), None
+    try:
+        sources = sha256_of(HERE / SOURCES)
+    except OSError:
+        sources = None
+    if built_from != sources:
+        return (f"the installed helper was built from other sources than {HERE} has now ({SOURCES} changed since "
+                "the install); reinstall (shuteye install)"), None
+    try:
+        reference = read_pin()
+    except Refused:
+        reference = None
+    if digest == reference:
+        return None, f"the installed helper is the one its install recorded ({digest[:16]}), the reference build"
+    return None, (f"the installed helper is the one its install recorded ({digest[:16]}), built on this Mac from the "
+                  f"checked sources" + (f"; the reference build is {reference[:16]}" if reference else ""))
+
+
+def helper_build_problem():
+    """None when the installed helper is the one its install recorded (see installed_helper); else why not."""
+    return installed_helper()[0]
+
+
+def write_level(mac, level, why, dry_run=False):
+    """A normal write: only through the helper its install recorded, and the read-back must be exactly the level."""
+    if dry_run:
+        print(f"would set the front light to level {level} ({two(level)}) — {why}")
+        return None
+    problem = helper_build_problem()
+    if problem:
+        raise Refused(problem)
+    raw = helper(f"set {level}", mac)
+    log(f"set level {level} -> {raw} ({why})")
+    if raw != two(level):
+        raise Mismatch(f"the controller reads {raw} after setting {level}")
+    return raw
+
+
+# ---------------------------------------------------------------- commands
+
+def is_confirmed(state, mac):
+    seen = state["confirmed"].get(mac["model"])
+    return bool(seen and seen.get("key") == mac["key"])
+
+
+def require_confirmed(state, mac):
+    if not is_confirmed(state, mac):
+        raise Refused(f"the front light key on this {mac['name']} has not been confirmed yet; "
+                      "run `shuteye trial` while someone watches the light, then `shuteye confirm`")
+
+
+def apply(state, dry_run, why="saved setting"):
+    """Write only when the light differs from what it should be. Returns the level written, or None."""
+    mac = this_mac()
+    try:
+        require_confirmed(state, mac)
+    except Refused as error:
+        if not dry_run:
+            raise
+        print(f"(a real run would stop here: {error})")
+    want = wanted_level(state, now_minutes(), mac["max"])
+    if read_light()["raw"] == two(want):
+        if dry_run:
+            print(f"the front light already reads level {want}; nothing to write")
+        return None
+    try:
+        write_level(mac, want, why, dry_run)
+    except Mismatch:
+        raise
+    except Refused as error:
+        raise WriteFailed(str(error))
+    return want
+
+
+def cmd_mode(args, state):
+    if args.command == "dim" and args.percent is not None and not 1 <= args.percent <= 100:
+        raise Refused("dim takes 1 to 100 (0 is `off`)")
+
+    def choose(saved):
+        if args.command == "dim" and args.percent is not None:
+            saved["dim"] = args.percent
+        saved["mode"] = args.command
+
+    if args.dry_run:
+        choose(state)
+    else:
+        state = update_state(choose)
+        clear_watch_stop()
+    try:
+        apply(state, args.dry_run, why=args.command)
+    except Refused as error:
+        raise Refused(f"saved «{describe(state)}», not applied: {error}")
+    print(describe(state) if not args.dry_run else f"(dry run) would save: {describe(state)}")
+
+
+def cmd_night(args, state):
+    for value in (args.start, args.end):
+        if value:
+            parse_clock(value)
+
+    def night_rule(saved):
+        night = saved["night"]
+        for edge, value in (("from", args.start), ("to", args.end)):
+            if value:
+                night[edge] = value
+        night["enabled"] = args.switch == "on"
+
+    if args.dry_run:
+        night_rule(state)
+    else:
+        state = update_state(night_rule)
+        clear_watch_stop()
+    try:
+        apply(state, args.dry_run, why="night rule")
+    except Refused as error:
+        print(f"saved; not applied: {error}")
+    print(describe(state))
+
+
+def status_data(state):
+    watch = load_watch()
+    data = {"supported": False, "model": None, "name": None, "key": None, "version": VERSION,
+            "installed": HELPER_PLIST.exists(), "confirmed": False, "mode": state["mode"], "dim": state["dim"],
+            "night": state["night"], "night_now": in_night(state["night"], now_minutes()), "label": describe(state),
+            "level": None, "percent": None, "applied": None, "wanted": None,
+            "stopped": watch.get("menu") if watch.get("stopped") else None,
+            "restore_pending": bool(state.get("restore")), "problem": None, "watcher": watcher_registered()}
+    try:
+        mac = this_mac()
+    except Refused as error:
+        try:
+            mac = this_mac(strict=False)
+        except Refused:
+            data["problem"] = str(error)
+            return data
+        data["problem"] = "Reader out of date, reinstall needed" if reader_path() else "Not set up on this Mac yet"
+    data.update(supported=True, model=mac["model"], name=mac["name"], key=mac["key"])
+    data["confirmed"] = is_confirmed(state, mac)
+    data["wanted"] = wanted_level(state, now_minutes(), mac["max"])
+    if data["problem"]:
+        return data
+    try:
+        light = read_light()
+        data.update(level=light["level"], percent=level_to_percent(light["level"], mac["max"]),
+                    applied=light["applied"])
+    except Refused as error:
+        data["problem"] = str(error)
+    if data["problem"]:
+        pass
+    elif data["restore_pending"]:
+        data["problem"] = "A test did not finish: shuteye restore"
+    elif not data["installed"]:
+        data["problem"] = "Not set up on this Mac yet"
+    elif helper_build_problem():
+        data["problem"] = "Helper out of date, reinstall needed"
+    elif not data["confirmed"] and trial_waiting(state, mac):
+        data["problem"] = "Test not settled: shuteye trial --recheck"
+    elif not data["confirmed"]:
+        data["problem"] = "Waiting for the first test"
+    return data
+
+
+def trial_waiting(state, mac):
+    record = state["trial"].get(mac["model"]) or {}
+    return bool(record.get("waiting") and record.get("key") == mac["key"])
+
+
+def cmd_status(args, state):
+    data = status_data(state)
+    if args.json:
+        print(json.dumps(data))
+        return
+    if not data["supported"]:
+        print(f"Front light: {data['problem']}")
+        return
+    now = f"{data['percent']}% (level {data['level']})" if data["level"] is not None else "unreadable"
+    print(f"Front light on this {data['name']}: {data['label']}")
+    print(f"  reads now: {now}; key {data['key']}, applied value {data['applied']}")
+    print(f"  watcher: {'registered (' + WATCH_LABEL + ')' if data['watcher'] else 'not registered (shuteye watcher on)'}")
+    watch = load_watch()
+    if data["stopped"]:
+        print(f"  {data['stopped']} ({watch.get('stopped')}); choose On, Dim or Off to let it write again")
+    elif watch.get("failed"):
+        print(f"  the watcher's last write failed ({watch.get('streak')} of {WATCH_LIMIT} before it stops): "
+              f"{watch['failed']}")
+    if data["problem"]:
+        print(f"  {data['problem']}")
+
+
+def put_back(mac, raw, strict):
+    """Write a recorded raw value (two equal bytes) and return what the helper and, when present, the reader
+    read afterwards: (helper raw, reader raw or None). A `get` first, so a helper for another key is refused
+    before it is asked to write anything."""
+    helper("get", mac, strict)
+    by_helper = helper(f"set {int(raw[:2], 16)}", mac, strict)
+    log(f"put back {mac['key']} {raw} -> {by_helper}")
+    by_reader = None
+    if reader_path():
+        try:
+            by_reader = read_light()["raw"]
+        except Refused:
+            pass
+    return by_helper, by_reader
+
+
+def wait_for_applied(want, stop=lambda: False):
+    """Polls the applied value after a restore until it equals want, SETTLE seconds pass, or stop() is true.
+    Returns (last value, trace): the first reading and every change, as (seconds, value)."""
+    start = time.time()
+    trace = []
+    while True:
+        try:
+            got = read_light()["applied"]
+        except Refused:  # one unreadable moment is not an answer; keep polling until the time is up
+            got = "unreadable"
+        if not trace or trace[-1][1] != got:
+            trace.append((time.time() - start, got))
+        if got == want or time.time() - start >= SETTLE or stop():
+            return got, trace
+        time.sleep(0.25)
+
+
+def cmd_trial(args, state):
+    """Off, back, off, back: two clear blinks, then the exact old bytes again, checked by the reader.
+    Prints LS0C and the applied value (LS0P) at each step, with times, as a second signal next to the eye."""
+    mac = this_mac()
+    if getattr(args, "recheck", False):
+        return trial_recheck(args, state, mac)
+    if is_confirmed(state, mac):
+        raise Refused(f"already confirmed on this {mac['name']}; a new trial needs `shuteye confirm --remove`")
+    if state.get("restore"):
+        raise Refused("an earlier trial did not finish putting the light back: run `shuteye restore` first")
+    before = read_light()
+    raw, level = before["raw"], before["level"]
+    if raw[:2] != raw[2:]:
+        raise Refused(f"the light reads {raw}; the helper can only restore two equal bytes, so no trial")
+    if level == 0:
+        raise Refused("the light reads off already; a trial needs it on")
+    steps = [(0, "off"), (level, "back"), (0, "off"), (level, "back")]
+    if args.dry_run:
+        print(f"would record {mac['key']} = {raw} as the value to restore, then write "
+              + ", ".join(two(v) for v, _ in steps) + f" {TRIAL_HOLD:g} s apart, then {raw} again and compare")
+        return 0
+    problem = helper_build_problem()
+    if problem:
+        raise Refused(problem)
+    if helper("get", mac) != raw:
+        raise Refused("the helper and the reader read different values; no trial")
+
+    marker = {"model": mac["model"], "key": mac["key"], "raw": raw, "applied": before["applied"], "at": stamp()}
+    state = update_state(lambda saved: saved.update(restore=marker))
+    log(f"trial on {mac['model']} key {mac['key']}: recorded {raw} (applied {before['applied']})")
+    say(f"Watch the front light of this {mac['name']}: it goes off twice for {TRIAL_HOLD:g} s.")
+    say(f"  before          {mac['key']} {raw}  {mac['applied']} {before['applied']}")
+
+    # A signal only records itself; the steps stop at the next check and the restore always runs.
+    trace, failure, stopped_by = [], None, []
+
+    def on_signal(signum, frame):
+        stopped_by.append(signal.Signals(signum).name)
+
+    previous = {sig: signal.signal(sig, on_signal) for sig in TRIAL_SIGNALS}
+    t0 = time.time()
+    try:
+        try:
+            for value, label in steps:
+                if stopped_by:
+                    break
+                write_level(mac, value, f"trial: {label}")
+                now = read_light()
+                trace.append((value, now["applied"]))
+                say(f"  {label:<6}{time.time() - t0:6.1f} s  "
+                    f"{mac['key']} {now['raw']}  {mac['applied']} {now['applied']}")
+                end = time.time() + TRIAL_HOLD
+                while time.time() < end and not stopped_by:
+                    time.sleep(0.05)
+        except Exception as error:  # whatever stopped the steps, the restore below still runs
+            failure = str(error)
+        by_helper, by_reader = put_back(mac, raw, strict=True)
+        restored_at = time.time() - t0
+        applied_after, applied_trace = (wait_for_applied(before["applied"], lambda: bool(stopped_by))
+                                        if by_reader == raw else (None, []))
+        exact = by_helper == raw and by_reader == raw
+        applied_back = applied_after == before["applied"]
+        followed = bool(trace) and all((a == "0000") == (v == 0) for v, a in trace)
+        signal_name = stopped_by[0] if stopped_by else None
+        clean = exact and not failure and not signal_name
+
+        def record(saved):
+            if exact:
+                saved.pop("restore", None)
+            saved["trial"][mac["model"]] = {"key": mac["key"], "passed": clean and applied_back,
+                                            "waiting": clean and not applied_back, "raw": raw,
+                                            "applied": before["applied"], "followed": followed, "at": stamp()}
+
+        update_state(record)
+        log(f"trial on {mac['model']} key {mac['key']}: exact={exact} applied_back={applied_back} "
+            f"applied_trace={applied_trace} followed={followed} signal={signal_name} failure={failure}")
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+    first = applied_trace[0][1] if applied_trace else "not read"
+    say(f"  after {restored_at:6.1f} s  {mac['key']} {by_reader}  {mac['applied']} {first}")
+    if applied_trace:
+        say(f"  {mac['applied']} after the restore: "
+            + ", ".join(f"{t:.1f} s {v}" for t, v in applied_trace)
+            + (f" (back to {before['applied']})" if applied_back else f" (not back to {before['applied']})"))
+    if not exact:
+        seen = by_reader or f"{by_helper} by the helper (the reader gave nothing)"
+        raise Refused(f"the light reads {seen}, not {raw} as before: run `shuteye restore`")
+    if signal_name:
+        raise Refused(f"the trial was stopped by {signal_name}; the light is back to {raw} exactly; nothing confirmed")
+    if failure:
+        raise Refused(f"the trial stopped: {failure}; the light is back to {raw} exactly")
+    if not applied_back:
+        raise Refused(f"restore written, applied value not back yet: {mac['key']} reads {raw} exactly, but "
+                      f"{mac['applied']} reads {applied_after}, not {before['applied']}, after {SETTLE:g} s. "
+                      "Do not confirm; check again with `shuteye trial --recheck` (it only reads)")
+    say_passed(mac, raw, followed)
+
+
+def say_passed(mac, raw, followed):
+    signal_text = (f"{mac['applied']} followed each step (0000 when off), a second sign the key drives the light"
+                   if followed else f"{mac['applied']} did not follow; only your eye counts")
+    say(f"Back to {raw} exactly. {signal_text}.")
+    say("Did the light go off twice, and is it back to normal now? Then: shuteye confirm")
+
+
+def trial_recheck(args, state, mac):
+    """Only reads: a trial that ended with the restore written but the applied value not back passes once
+    LS0C still reads the recorded value and LS0P is back to its old value."""
+    record = state["trial"].get(mac["model"]) or {}
+    if not trial_waiting(state, mac):
+        raise Refused(f"no trial on this {mac['name']} is waiting for its applied value; nothing to recheck")
+    light = read_light()
+    say(f"  now             {mac['key']} {light['raw']}  {mac['applied']} {light['applied']}")
+    if light["raw"] != record["raw"]:
+        raise Refused(f"{mac['key']} reads {light['raw']}, not {record['raw']} as after the trial; no pass")
+    if light["applied"] != record["applied"]:
+        raise Refused(f"{mac['applied']} still reads {light['applied']}, not {record['applied']}; "
+                      "check again later, and do not confirm")
+    if args.dry_run:
+        print("(dry run) would record the trial as passed")
+        return
+    record.update(passed=True, waiting=False, rechecked=stamp())
+    update_state(lambda saved: saved["trial"].update({mac["model"]: record}))
+    log(f"trial --recheck on {mac['model']} key {mac['key']}: {mac['applied']} back to {record['applied']}, passed")
+    say_passed(mac, record["raw"], record.get("followed"))
+
+
+def say(text):
+    """Trial output; a closed terminal (SIGHUP) must not stop the restore."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+
+
+def cmd_restore(args, state):
+    """Always available: the value the trial recorded, or full. Works before confirm, with an older helper
+    or reader, and without the reader."""
+    mac = this_mac(strict=False)
+    marker = state.get("restore") or {}
+    if marker.get("model") == mac["model"] and marker.get("key") == mac["key"]:
+        raw, source = marker["raw"], f"the value recorded before the trial at {marker.get('at')}"
+    else:
+        raw, source = two(mac["max"]), "full brightness"
+    if args.dry_run:
+        print(f"would set {mac['key']} back to {raw} ({source})")
+        return
+    by_helper, by_reader = put_back(mac, raw, strict=False)
+    if by_helper != raw or by_reader not in (None, raw):
+        raise Refused(f"the light reads {by_reader or by_helper} after writing {raw}")
+    def restored(saved):
+        saved.pop("restore", None)
+        if is_confirmed(saved, mac):
+            saved["mode"] = "on"  # so the watcher keeps it, not the old setting
+
+    state = update_state(restored)
+    print(f"The front light reads {raw} again ({source}).")
+    if in_night(state["night"], now_minutes()) and is_confirmed(state, mac):
+        print("The night rule switches it off again within 30 s; `shuteye night off` keeps it on.")
+
+
+def cmd_confirm(args, state):
+    mac = this_mac()
+    if args.remove:
+        text = f"No longer confirmed on this {mac['name']}."
+    else:
+        trial = state["trial"].get(mac["model"]) or {}
+        if not (trial.get("passed") and trial.get("key") == mac["key"]):
+            raise Refused(f"no passed trial of key {mac['key']} on this {mac['name']}: run `shuteye trial` first")
+        text = f"Confirmed: key {mac['key']} drives the front light of this {mac['name']}."
+    if args.dry_run:
+        print(f"(dry run) would record: {text}")
+        return
+
+    def confirm(saved):
+        if args.remove:
+            saved["confirmed"].pop(mac["model"], None)
+        else:
+            saved["confirmed"][mac["model"]] = {"key": mac["key"], "at": stamp()}
+
+    update_state(confirm)
+    log(f"confirm{' --remove' if args.remove else ''} {mac['model']} {mac['key']}")
+    print(text)
+
+
+def cmd_apply(args, state):
+    if not args.dry_run:
+        clear_watch_stop()
+    written = apply(state, args.dry_run)
+    if written is not None and not args.dry_run:
+        print(f"set to level {written}")
+
+
+def stop_watch(reason, menu):
+    save_watch({"stopped": reason, "menu": menu, "at": stamp()})
+    return f"stopped writing: {reason}"
+
+
+def watch_round(dry_run):
+    """One round of the watcher; returns a problem to log, or None."""
+    watch = load_watch()
+    stopped = watch.get("stopped")
+    if stopped:
+        return f"stopped writing since {watch.get('at')}: {stopped}"
+    failed = None
+    try:
+        written = apply(load_state(), dry_run, why="watch")
+    except Mismatch as error:
+        return stop_watch(f"{error}", "Stopped: the light did not take it")
+    except WriteFailed as error:  # a round that needed a write all the same: it counts toward the stop
+        written, failed = True, str(error)
+    except Refused as error:
+        return str(error)
+    except Exception as error:  # keep watching; the log says what went wrong
+        return f"unexpected: {error}"
+    if dry_run:
+        return None
+    if written is None:
+        if watch.get("streak"):
+            save_watch({})
+        return None
+    streak = int(watch.get("streak") or 0) + 1
+    if streak >= WATCH_LIMIT:
+        if failed:
+            return stop_watch(f"the write failed, {streak} rounds in a row needed one: {failed}",
+                              "Stopped: the write keeps failing")
+        return stop_watch(f"the light needed a write {streak} rounds in a row, so something keeps resetting it",
+                          "Stopped: the Mac keeps resetting it")
+    save_watch({"streak": streak, "failed": failed} if failed else {"streak": streak})
+    return f"write failed: {failed}" if failed else None
+
+
+def cmd_watch(args, state):
+    """Always on. A wake shows up as a gap in the clock; apply at once then. Problems are logged once each."""
+    last_problem = "not started"  # so the first round is always logged, «ok» included
+    while True:
+        problem = watch_round(args.dry_run)
+        if problem != last_problem:
+            log(f"watch: {problem or 'ok'}")
+            print(f"watch: {problem or 'ok'}", flush=True)
+            last_problem = problem
+        if args.once:
+            return
+        wait_for_next_round()
+
+
+def wait_for_next_round():
+    """Back after WATCH_EVERY seconds, or at once after a wake: a 5-second nap that took much longer means the Mac
+    slept, and the controller may have put the light back to its default."""
+    waited, wall = 0, time.time()
+    while waited < WATCH_EVERY:
+        time.sleep(5)
+        waited += 5
+        now = time.time()
+        if now - wall > 15:
+            return
+        wall = now
+
+
+def check(rows, ok, text):
+    rows.append(("ok  " if ok else "FAIL") + "  " + text)
+    return ok
+
+
+def owned_by_root(path, mode_mask=0o022):
+    """Root's alone: a real file or folder, not a link, owned by root, not writable by group or others (mode_mask),
+    and without an access control list that allows anyone anything."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return (st.st_uid == 0 and not stat.S_ISLNK(st.st_mode) and not (st.st_mode & mode_mask)
+            and not acl_allows(path))
+
+
+def cmd_doctor(args, state):
+    rows = []
+    switches = sorted(name for name in os.environ if name.startswith(TEST_SWITCHES))
+    check(rows, not switches,
+          f"test switches set: {', '.join(switches)}; the tests use them to point this tool at other files or another "
+          "clock, so these rows may not describe this Mac" if switches else
+          f"no {TEST_SWITCHES}* test switch is set")
+    try:
+        table = load_table()
+        check(rows, True, f"model table: {len(table)} models; this tool is version {VERSION}")
+    except ValueError as error:
+        check(rows, False, str(error))
+    reader = reader_path()
+    check(rows, bool(reader), f"reader: {reader or 'missing (shuteye install)'}")
+    mac = None
+    try:
+        mac = this_mac()
+        check(rows, True, f"this Mac: {mac['model']} = {mac['name']}, key {mac['key']}; the reader agrees")
+        light = read_light()
+        check(rows, True, f"reads {light['raw']} (level {light['level']}), {mac['applied']} {light['applied']}, "
+                          "without root")
+    except Refused as error:
+        check(rows, False, str(error))
+    if check(rows, HELPER_PLIST.exists(), f"helper job {HELPER_PLIST}"):
+        trusted = check(rows, owned_by_root(HELPER_PLIST), "helper job file is root-owned and not writable by others")
+        uid = os.getuid()
+        same = read_job() == helper_job(uid)
+        trusted = check(rows, same,
+                        f"helper job file is exactly what install-helper.sh writes: {INSTALLED_HELPER} for uid {uid} "
+                        "(the file; what launchd loaded is not read)"
+                        if same else
+                        f"helper job {HELPER_PLIST} is not the one install-helper.sh writes for uid {uid}, so launchd "
+                        "may start another program; reinstall (shuteye install)") and trusted
+        for path in (HELPER_BIN, HELPER_BIN.parent) + ((HELPER_RECORD,) if os.path.lexists(HELPER_RECORD) else ()):
+            trusted = check(rows, owned_by_root(path), f"{path} is root-owned and not writable by others") and trusted
+        problem, what = installed_helper()
+        trusted = check(rows, not problem, problem or what) and trusted
+        sock = Path(SOCKET)
+        try:
+            st = sock.stat()
+            trusted = check(rows, st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0,
+                            f"{SOCKET} belongs to you alone (mode {oct(st.st_mode & 0o777)})") and trusted
+        except OSError:
+            trusted = check(rows, False, f"{SOCKET} missing")
+        if mac and not trusted:
+            check(rows, False, "helper not asked: it failed a check above, so doctor does not start it")
+        elif mac:
+            try:
+                check(rows, True, f"helper answers {helper('get', mac)} for key {mac['key']}, version {VERSION}")
+            except Refused as error:
+                check(rows, False, str(error))
+    marker = state.get("restore")
+    check(rows, not marker, f"a trial's restore is pending since {marker.get('at')}: shuteye restore"
+          if marker else "no restore pending")
+    watch = load_watch()
+    check(rows, not watch.get("stopped"),
+          f"watcher stopped writing since {watch.get('at')}: {watch.get('stopped')} (choose a setting to retry)"
+          if watch.get("stopped") else
+          f"watcher may write ({watch.get('streak') or 0} of {WATCH_LIMIT} rounds in a row needed one"
+          + (f"; the last write failed: {watch['failed']})" if watch.get("failed") else ")"))
+    check(rows, True, f"watcher: {'registered (' + WATCH_LABEL + ')' if watcher_registered() else 'not registered; optional (shuteye watcher on)'}")
+    if mac:
+        seen = state["confirmed"].get(mac["model"])
+        if seen:
+            when = seen["at"]
+        elif trial_waiting(state, mac):
+            when = "not yet: the trial waits for the applied value (shuteye trial --recheck)"
+        else:
+            when = "not yet (trial, then confirm)"
+        check(rows, is_confirmed(state, mac), f"confirmed on this Mac: {when}")
+    print(f"saved setting: {describe(state)}")
+    print("\n".join(rows))
+    return 0 if all(r.startswith("ok") for r in rows) else 1
+
+
+def admin_prompt(script, arguments, prompt, dry_run):
+    """The system's own administrator dialog: one password, one click. Arguments are quoted for /bin/sh.
+    Root gets nothing from the caller's environment: `do shell script` hands osascript's environment to root's
+    /bin/sh, which is bash 3.2 and runs what SHELLOPTS, PS4 and the like hold before the script's first line. So
+    osascript starts with PATH alone, and the script runs under `env -i` with PATH alone."""
+    command = " ".join(shlex_quote(a) for a in ["/usr/bin/env", "-i", f"PATH={ROOT_PATH}", "/bin/sh", str(script),
+                                                *arguments])
+    apple = f'do shell script {applescript_quote(command)} with prompt {applescript_quote(prompt)} with administrator privileges'
+    if dry_run:
+        print(f"would show the admin prompt «{prompt}» and run as root:\n  {command}")
+        return
+    result = subprocess.run(["/usr/bin/osascript", "-e", apple], capture_output=True, text=True,
+                            env={"PATH": ROOT_PATH})
+    if result.returncode != 0:
+        raise Refused(f"the admin step did not run: {result.stderr.strip() or result.returncode}")
+    if result.stdout.strip():
+        print(result.stdout.strip())
+
+
+def shlex_quote(text):
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
+def applescript_quote(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def install_source(here=HERE):
+    """(commit, pinned sha256) when `here` may be installed from: a git checkout with no uncommitted or untracked
+    change in the folder, so what root runs is a commit you can name and compare."""
+    here = Path(here).resolve()
+    found = git_folders(here)
+    if not found or not found[1]:
+        raise Refused(f"{here} is not a git checkout; install from a `git clone` of the repository")
+    dot, folders, _ = found
+    # git reads only the configuration in the checked git folder: not yours, not the system's, so no filter or other
+    # program named there can be selected by a file in the clone. Its files are read by git's own parser, without
+    # includes, before git looks at the repository.
+    env = {"PATH": ROOT_PATH, "HOME": str(HOME), "LANG": "C", "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null"}
+    for config in (folders[-1] / "config", folders[0] / "config.worktree"):
+        if not os.path.lexists(config):
+            continue
+        listed = subprocess.run(["/usr/bin/git", "config", "--file", str(config), "--no-includes", "--list", "-z"],
+                                capture_output=True, text=True, env=env, cwd="/")
+        keys = [entry.split("\n", 1)[0] for entry in listed.stdout.split("\0") if entry]
+        named = [key for key in keys if key == "include.path" or key.startswith("filter.")
+                 or (key.startswith("includeif.") and key.endswith(".path"))]
+        if listed.returncode != 0 or named:
+            raise Refused(f"{config} " + (f"sets {named[0]}" if named else "cannot be read by git") + ": another file "
+                          "or a program the clone check does not cover; nothing installed")
+    if os.path.lexists(folders[-1] / "objects/info/alternates"):
+        raise Refused(f"{folders[-1]} takes objects from another folder (objects/info/alternates), which the clone "
+                      "check does not cover; nothing installed")
+
+    def git(*args):
+        # git uses exactly the git folder the clone check covered (no search of its own), and runs none of the
+        # programs its configuration can name for these commands: core.fsmonitor on every status, a post-index-change
+        # hook when status refreshes the index, a signature program for log, a fetch of missing objects. It is the
+        # system's git, not the first one on PATH.
+        return subprocess.run(["/usr/bin/git", f"--git-dir={folders[0]}", f"--work-tree={dot.parent}",
+                               "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                               "-c", "log.showSignature=false", "-C", str(here), *args], capture_output=True,
+                              text=True, env=env)
+
+    try:
+        inside = git("rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
+        common = git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.rstrip("\n")
+    except OSError:
+        inside = False
+    if not inside:
+        raise Refused(f"{here} is not a git checkout; install from a `git clone` of the repository")
+    if not common or Path(common).resolve() != folders[-1]:
+        raise Refused(f"git reads {common or 'another folder'}, not the git folder the clone check covered "
+                      f"({folders[-1]}); nothing installed")
+    flags = git("ls-files", "-v", "--", ".")
+    skipped = [line[2:] for line in flags.stdout.splitlines() if line[:1].islower() or line[:1] == "S"]
+    if flags.returncode != 0 or skipped:
+        raise Refused(f"git is told not to look at changes to {', '.join(skipped[:3]) or 'files'} in {here} "
+                      "(assume-unchanged or skip-worktree), so a clean status would prove nothing; nothing installed")
+    status = git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all", "--", ".")
+    if status.returncode != 0:
+        raise Refused(f"git status failed in {here}: {status.stderr.strip()}; nothing installed")
+    dirty = status.stdout.rstrip()
+    if dirty:
+        raise Refused(f"uncommitted changes in {here}; nothing installed:\n{dirty}")
+    last = git("log", "-1", "--format=%h", "--abbrev=10", "--", ".")
+    commit = last.stdout.strip() if last.returncode == 0 else ""
+    if not commit:
+        raise Refused(f"{here} has no commit yet; nothing installed")
+    return commit, read_pin(here / "helper.sha256")
+
+
+def install_prompt(commit, digest, reference):
+    return ("ShutEye wants to install its helper (msm-front-light-helper), which may only dim or switch off the front light. "
+            f"Commit {commit}, helper sha256 {digest[:16]}"
+            + (", the reference build." if reference else ", built on this Mac; not the reference build."))
+
+
+def build_environment(tmp=None):
+    """The only variables the build sees. Nothing from the caller's environment reaches the compiler, so no CPATH,
+    C_INCLUDE_PATH, SDKROOT, PATH or DEVELOPER_DIR entry can put a file or a compiler from outside the checked copies
+    and the Xcode an administrator selected (`xcode-select`) into the helper. The compiler's own temporary files go
+    into `tmp`, inside the private folder."""
+    env = {"PATH": ROOT_PATH, "LANG": "C"}
+    if tmp:
+        env["TMPDIR"] = str(tmp)
+    return env
+
+
+def changeable(entry, sticky_ok=False):
+    """Whether another account could change this file or folder: it belongs to another account than this one or
+    root, group or others may write it, or an access control list allows anyone anything (deny entries, such as a
+    home folder's «everyone deny delete», are fine). With sticky_ok a sticky folder such as /private/tmp is fine, as
+    nobody can rename or replace what others keep in it."""
+    st = entry.lstat()
+    sticky = sticky_ok and stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX
+    return st.st_uid not in (0, os.getuid()) or bool(st.st_mode & 0o022 and not sticky) or acl_allows(entry)
+
+
+def acl_allows(path):
+    """Whether an access control list on `path` (a link itself, not where it points) allows anyone anything. Deny
+    entries are fine. True when the list cannot be read."""
+    try:
+        libc = libsystem()
+        ctypes.set_errno(0)
+        acl = libc.acl_get_link_np(os.fsencode(str(path)), 0x100)  # ACL_TYPE_EXTENDED
+    except (OSError, AttributeError):
+        return True
+    if not acl:
+        return ctypes.get_errno() != errno.ENOENT  # ENOENT: no list at all (callers have looked at the file first)
+    try:
+        entry, which = ctypes.c_void_p(), 0  # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY (-1)
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+            tag = ctypes.c_int()
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != 2:  # ACL_EXTENDED_DENY
+                return True
+            which = -1
+        return False
+    finally:
+        libc.acl_free(acl)
+
+
+def libsystem():
+    if not hasattr(libsystem, "lib"):
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.acl_get_link_np.restype = ctypes.c_void_p
+        lib.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        lib.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        lib.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        lib.acl_free.argtypes = [ctypes.c_void_p]
+        try:  # Intel Macs name the 64-bit-inode statfs so; on Apple silicon it is the only one, plain statfs
+            lib.statfs64 = lib["statfs$INODE64"]
+        except AttributeError:
+            lib.statfs64 = lib["statfs"]
+        lib.statfs64.argtypes = [ctypes.c_char_p, ctypes.POINTER(StatFS)]
+        libsystem.lib = lib
+    return libsystem.lib
+
+
+class StatFS(ctypes.Structure):
+    """struct statfs as macOS has it (64-bit inode numbers): only f_flags is read."""
+    _fields_ = [("f_bsize", ctypes.c_uint32), ("f_iosize", ctypes.c_int32), ("f_blocks", ctypes.c_uint64),
+                ("f_bfree", ctypes.c_uint64), ("f_bavail", ctypes.c_uint64), ("f_files", ctypes.c_uint64),
+                ("f_ffree", ctypes.c_uint64), ("f_fsid", ctypes.c_int32 * 2), ("f_owner", ctypes.c_uint32),
+                ("f_type", ctypes.c_uint32), ("f_flags", ctypes.c_uint32), ("f_fssubtype", ctypes.c_uint32),
+                ("f_fstypename", ctypes.c_char * 16), ("f_mntonname", ctypes.c_char * 1024),
+                ("f_mntfromname", ctypes.c_char * 1024), ("f_flags_ext", ctypes.c_uint32),
+                ("f_reserved", ctypes.c_uint32 * 7)]
+
+
+def ignores_ownership(path):
+    """Whether `path` (where a link points, for a link) is on a volume mounted with ownership ignored («noowners»,
+    common on external disks): there every account may change every file, whatever owner and mode say. True when it
+    cannot be told."""
+    info = StatFS()
+    try:
+        if libsystem().statfs64(os.fsencode(str(path)), ctypes.byref(info)) != 0:
+            return True
+    except (OSError, AttributeError):
+        return True
+    return bool(info.f_flags & 0x00200000)  # MNT_IGNORE_OWNERSHIP
+
+
+class Unsafe(Exception):
+    """Something the clone check cannot vouch for: «<path> <why>»."""
+
+
+def pointer(path):
+    """The one line of a small regular file such as a `.git` file or `commondir`, as git reads it (only line ends
+    removed); None for anything else. Opened once, never through a link and never waiting, and read only up to 4 KB."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, 4097)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        text = data.decode().rstrip("\r\n")
+    except UnicodeDecodeError:
+        return None
+    return text if text and len(data) <= 4096 and "\n" not in text and "\0" not in text else None
+
+
+def resolved(path):
+    """Where `path` leads, or None when it leads nowhere or through a loop of links."""
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def git_folders(here):
+    """(the `.git` entry, the folders git reads, the paths as written that lead to them) for the checkout `here` is in:
+    the `.git` folder or, for a `.git` file («gitdir: …»: a worktree or a separate git folder), the folder it names
+    and that folder's common folder (`commondir`). Found without running git, because git runs programs its
+    configuration and hooks name; install_source then makes git use exactly these. No folders when the `.git` entry
+    names none this can follow the way git does. None outside a checkout."""
+    for folder in (here, *here.parents):
+        dot = folder / ".git"
+        if not os.path.lexists(dot):
+            continue
+        written = [folder / os.readlink(dot)] if dot.is_symlink() else []
+        if dot.is_dir():
+            gitdir = resolved(dot)
+        else:
+            named = re.fullmatch(r"gitdir: (.+)", pointer(dot) or "")
+            if not named:
+                return dot, [], written
+            written.append(folder / named.group(1))
+            gitdir = resolved(written[-1])
+        if gitdir is None:
+            return dot, [], written
+        folders = [gitdir]
+        if os.path.lexists(gitdir / "commondir"):
+            common = pointer(gitdir / "commondir")
+            if not common:
+                return dot, [], written
+            written.append(gitdir / common)
+            folders.append(resolved(written[-1]))
+        if not all(path and path.is_dir() for path in folders):
+            return dot, [], written
+        return dot, folders, written
+    return None
+
+
+def changeable_on_the_way(path):
+    """The first folder or link on the way to `path` (absolute, as written, `..` included) that another account could
+    change, or None. The way is walked as the system walks it: one part at a time from `/`, each part checked as it is
+    reached, a link replaced by what it names one link at a time (so a link it leads to is checked too), and `..`
+    taken from the folder actually reached. A volume that ignores ownership on the way, or more than 40 links, raises
+    Unsafe."""
+    todo, at, device, links = list(path.parts[1:]), Path("/"), None, 0
+    while todo:
+        part = todo.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            at = at.parent
+            continue
+        at = at / part
+        st = at.lstat()
+        if changeable(at, sticky_ok=True):
+            return at
+        if stat.S_ISLNK(st.st_mode):
+            links += 1
+            if links > 40:
+                raise Unsafe(f"{path} goes through more than 40 links")
+            named = Path(os.readlink(at))
+            todo = list(named.parts[1:] if named.is_absolute() else named.parts) + todo
+            at = Path("/") if named.is_absolute() else at.parent
+        elif st.st_dev != device:
+            device = st.st_dev
+            if ignores_ownership(at):
+                raise Unsafe(f"{at} is on a volume that ignores ownership (mounted noowners), where every account "
+                             "may change every file")
+    return None
+
+
+def changeable_inside(folder, seen=None):
+    """The first file or folder inside `folder` that another account could change, or None. A link is checked where
+    it is, on the way and where it points, and a linked folder is walked too. A link that points nowhere, a folder
+    that cannot be read, or a volume inside that ignores ownership raises Unsafe."""
+    seen = set() if seen is None else seen
+    if folder in seen:
+        return None
+    seen.add(folder)
+    device = folder.stat().st_dev
+
+    def unreadable(error):
+        raise Unsafe(f"{error.filename} cannot be read ({error.strerror})")
+
+    for root, dirs, files in os.walk(folder, onerror=unreadable):
+        for name in dirs + files:
+            path = Path(root) / name
+            try:
+                st = path.lstat()
+                if changeable(path):
+                    return path
+                if stat.S_ISLNK(st.st_mode):
+                    target = path.resolve()
+                    if not target.exists():
+                        raise Unsafe(f"{path} is a link that points nowhere")
+                    found = changeable_on_the_way(Path(root) / os.readlink(path)) or changeable_by_others(target)
+                    if found:
+                        return found
+                    if ignores_ownership(target):
+                        raise Unsafe(f"{target} is on a volume that ignores ownership (mounted noowners), where every "
+                                     "account may change every file")
+                    if target.is_dir():
+                        found = changeable_inside(target, seen)
+                        if found:
+                            return found
+                elif stat.S_ISDIR(st.st_mode) and st.st_dev != device and ignores_ownership(path):
+                    raise Unsafe(f"{path} is on a volume that ignores ownership (mounted noowners), where every "
+                                 "account may change every file")
+            except FileNotFoundError:  # git removed it meanwhile (a lock file)
+                continue
+    return None
+
+
+def changeable_by_others(path, sticky_here=False):
+    """The first of `path` and the folders above it that another account could change, or None. A sticky folder
+    above `path` is fine; `path` itself only with sticky_here."""
+    for entry in (path, *path.parents):
+        if changeable(entry, sticky_ok=sticky_here or entry != path):
+            return entry
+    return None
+
+
+def refuse_shared_clone(here, outcome):
+    """Refused when another account could change what decides what root runs: the clone's folder or a folder above
+    it, this command line, the checkout's git folder and everything in it (git runs before the admin prompt, and
+    runs what its configuration names), sources.sha256, helper.sha256 or a file the list names (a missing or linked
+    listed file is left to checked_copies, which names it); and when any of them is on a volume mounted without
+    ownership. A file no other account can change now stays so, so what is checked once cannot be swapped by another
+    account later."""
+    here = Path(here).resolve()
+    cli = Path(__file__).resolve()
+    git = git_folders(here)
+    try:
+        for volume in (here, cli, *(git[1] if git else [])):
+            if ignores_ownership(volume):
+                raise Unsafe(f"{volume} is on a volume that ignores ownership (mounted noowners), where every account "
+                             "may change every file")
+        found = changeable_by_others(here) or changeable_by_others(cli)
+        if not found and git:
+            dot, folders, written = git
+            if not folders:
+                raise Unsafe(f"{dot} names no git folder")
+            found = dot if changeable(dot) else None
+            for path in written:
+                found = found or changeable_on_the_way(path)
+            for folder in folders:
+                found = found or changeable_by_others(folder) or changeable_inside(folder)
+    except Unsafe as error:
+        raise Refused(f"{error}, so nothing from {here} is trusted; {outcome}")
+    except OSError as error:
+        raise Refused(f"{error.filename or here} cannot be checked ({error.strerror}), so nothing from {here} is "
+                      f"trusted; {outcome}")
+    if not found:
+        pins = [here / SOURCES, here / "helper.sha256"]
+        for path in pins:
+            if path.is_symlink():
+                raise Refused(f"{path} is a link, so nothing from {here} is trusted; {outcome}")
+        try:
+            listed = [here / name for name in read_sources(here / SOURCES)[0]]
+        except Refused:
+            listed = []
+        for path in pins + listed:
+            if path.exists() and not path.is_symlink() and changeable(path):
+                found = path
+                break
+    if found:
+        raise Refused(f"{found} can be changed by another account, so nothing from {here} is trusted; {outcome}")
+
+
+def private_folder(prefix):
+    """A new folder only this account can open, made in this account's own temporary folder
+    (`getconf DARWIN_USER_TEMP_DIR`), never where TMPDIR points: no other account may be able to rename or swap
+    anything on the path to the files root runs later. Refused when a folder on that path is writable by another
+    account."""
+    try:
+        found = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True,
+                               timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        found = ""
+    parent = Path(found or "/private/tmp").resolve()
+    if ignores_ownership(parent):
+        raise Refused(f"{parent} is on a volume that ignores ownership (mounted noowners), so nothing is built or run "
+                      "below it")
+    shared = changeable_by_others(parent, sticky_here=True)  # nobody can rename the 0700 folder made in it
+    if shared:
+        raise Refused(f"{shared} can be changed by another account, so nothing is built or run below it")
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+
+
+def toolchain():
+    """What build.sh's compiler builds with, in the form of helper.sha256's reference line: compiler, linker and SDK
+    all go into the helper's bytes. None when any of the three cannot be read."""
+    def run(*command, stream="stdout"):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60, env=build_environment())
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return getattr(result, stream) if result.returncode == 0 else ""
+
+    xcrun = ("/usr/bin/xcrun", "--sdk", "macosx")  # as build.sh calls it
+    clang = re.match(r"(Apple clang version \S+ \(clang-[0-9.]+\))$",
+                     (run(*xcrun, "clang", "--version").splitlines() or [""])[0].strip())
+    linker = re.search(r"PROJECT:(ld-[0-9.]+)", run(*xcrun, "ld", "-v", stream="stderr"))
+    sdk = re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", run(*xcrun, "--show-sdk-version").strip())
+    if not (clang and linker and sdk):
+        return None  # a toolchain that cannot be named is never taken for «another compiler»
+    return f"{clang.group(1)}, {linker.group(1)}, macOS SDK {sdk.group(0)}"
+
+
+def build_checked(stage, pinned):
+    """The install's checks that need neither root nor a listed Mac: copy and check every file in sources.sha256,
+    build from those copies into the same private folder, hash the helper and compare it with the reference build.
+    Returns (helper, its sha256, sources.sha256's sha256, what to tell the user). Refuses when the files differ, or
+    when the helper differs from the reference and the toolchain cannot be named or is the reference's own: then
+    something else changed the build."""
+    source, out, tmp = stage / "source", stage / "build", stage / "tmp"
+    source.mkdir(mode=0o700)
+    tmp.mkdir(mode=0o700)
+    count, manifest = checked_copies(HERE, source, "nothing installed")
+    build(source, out, tmp)
+    helper = out / "msm-front-light-helper"
+    digest = sha256_of(helper)
+    checked = f"All {count} files match {SOURCES}"
+    if digest == pinned:
+        return helper, digest, manifest, f"{checked}. The helper matches the reference build ({digest[:16]})."
+    used, reference = toolchain(), reference_toolchain(HERE / "helper.sha256")
+    if not used or not reference:
+        raise Refused(f"the helper built here ({digest[:16]}) differs from the reference build ({pinned[:16]}), and "
+                      + ("this Mac's compiler, linker or SDK could not be named" if not used else
+                         "helper.sha256 does not name the reference build's compiler, linker and SDK")
+                      + "; nothing installed")
+    if used == reference:
+        raise Refused(f"the helper built here ({digest[:16]}) differs from the reference build ({pinned[:16]}) although "
+                      f"it was built with the reference's own compiler, linker and SDK ({used}); something else "
+                      "changed the build; nothing installed")
+    return helper, digest, manifest, (f"{checked}. The helper built here ({digest[:16]}) differs from the reference build "
+                            f"({pinned[:16]}). Your toolchain reports itself as {used}; the reference was built with "
+                            f"{reference}. This build is the one installed, and its hash is recorded so doctor can "
+                            "tell later whether it was replaced.")
+
+
+def cmd_install(args, state):
+    refuse_shared_clone(HERE, "nothing installed")  # before git runs in it
+    commit, pinned = install_source()
+    mac = mac_from_table()
+    if getattr(args, "via_terminal", False):
+        return install_via_terminal(args.dry_run)
+    stage = private_folder("msm-front-light-")
+    try:
+        if args.dry_run:
+            count, _ = checked_copies(HERE, stage, "nothing installed")
+            print(f"All {count} files in {HERE} match {SOURCES} (commit {commit}). Would copy them into a private "
+                  f"temporary folder, build there and compare the helper with the reference build ({pinned[:16]}); "
+                  "another compiler gives another hash and is named, not refused")
+            admin_prompt("<temporary folder>/source/install-helper.sh",
+                         ["<temporary folder>/build/msm-front-light-helper", "<its sha256>", str(os.getuid()),
+                          "<sources.sha256's sha256>"],
+                         install_prompt(commit, "<its sha256>", False), True)
+            print(f"then install the reader to {INSTALLED_READER} and link {INSTALLED_CLI} -> {HERE / 'msm-front-light'}")
+            print("This dry run built nothing, so it did not compare the helper with the reference build.")
+            return
+        helper_path, digest, manifest, note = build_checked(stage, pinned)
+        print(note)
+        # Root runs the checked copy of install-helper.sh, copies the helper into its own folder and checks the copy
+        # against this digest: what was hashed here is what launchd runs. It records both sums for doctor.
+        admin_prompt(stage / "source" / "install-helper.sh",
+                     [str(helper_path), digest, str(os.getuid()), manifest],
+                     install_prompt(commit, digest, digest == pinned), False)
+        # The reader and the CLI link change only once the helper is in place, so all three stay one version.
+        INSTALLED_READER.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(stage / "build" / "msm-front-light-read", INSTALLED_READER)
+        if INSTALLED_CLI.is_symlink() or INSTALLED_CLI.exists():
+            INSTALLED_CLI.unlink()
+        INSTALLED_CLI.symlink_to(HERE / "msm-front-light")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    log(f"install {mac['model']} commit {commit} helper sha256 {digest}: {note}")
+    print(f"Installed on this {mac['name']} (commit {commit}, helper {digest[:16]}).")
+    try:
+        print(f"The helper answers {helper('get', this_mac())} for key {mac['key']}, version {VERSION}. "
+              "Next: shuteye trial, while you watch the light.")
+    except Refused as error:
+        print(f"But the helper does not answer as expected yet: {error}. Run shuteye doctor.")
+
+
+def install_via_terminal(dry_run):
+    """Over SSH there is no screen for the admin dialog: open Terminal in the logged-in session instead,
+    where `shuteye install` shows it on that Mac's display."""
+    if dry_run:
+        print(f"would open Terminal on this Mac's screen running {HERE / 'msm-front-light'} install")
+        return
+    folder = private_folder("msm-front-light-setup-")
+    script = folder / "ShutEye setup.command"
+    script.write_text(f"#!/bin/sh\nexec {shlex_quote(str(HERE / 'msm-front-light'))} install\n")
+    script.chmod(0o755)
+    subprocess.run(["/usr/bin/open", "-a", "Terminal", str(script)], check=True)
+    print("The admin prompt is waiting on this Mac's screen.")
+
+
+def build(source, out, tmp):
+    """build.sh from the checked copies in `source`; it compiles only what is in that folder."""
+    result = subprocess.run(["/bin/sh", str(source / "build.sh"), str(out)], capture_output=True, text=True,
+                            env=build_environment(tmp))
+    if result.returncode != 0:
+        raise Refused(f"build failed: {(result.stderr or result.stdout).strip()[-400:]}")
+
+
+def watch_agent():
+    return LAUNCH_AGENTS / f"{WATCH_LABEL}.plist"
+
+
+def launchctl(*args):
+    return subprocess.run([LAUNCHCTL, *args], capture_output=True, text=True, timeout=30)
+
+
+def watch_domain():
+    return f"gui/{os.getuid()}"
+
+
+def watcher_registered():
+    """The watcher's LaunchAgent file is in place and launchd has it loaded."""
+    if not watch_agent().exists():
+        return False
+    try:
+        return launchctl("print", f"{watch_domain()}/{WATCH_LABEL}").returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def watch_plist_text():
+    """The LaunchAgent from launchd/, with the CLI link and the home folder filled in."""
+    return WATCH_TEMPLATE.read_text().replace("__CLI__", str(INSTALLED_CLI)).replace("__HOME__", str(HOME))
+
+
+def cmd_watcher(args, state):
+    agent = watch_agent()
+    if args.switch == "off":
+        if args.dry_run:
+            print(f"would run launchctl bootout {watch_domain()}/{WATCH_LABEL} and remove {agent}")
+            return
+        launchctl("bootout", f"{watch_domain()}/{WATCH_LABEL}")
+        if agent.exists():
+            agent.unlink()
+        log("watcher off")
+        print("The watcher is off. The light keeps its current level until the Mac restarts or sleeps.")
+        return
+    mac = this_mac()
+    require_confirmed(state, mac)
+    if not INSTALLED_CLI.exists():
+        raise Refused(f"{INSTALLED_CLI} is missing; run shuteye install first")
+    if args.dry_run:
+        print(f"would write {agent} (runs {INSTALLED_CLI} watch with /usr/bin/python3) and load it with "
+              f"launchctl bootstrap {watch_domain()}")
+        return
+    LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
+    tmp = agent.with_suffix(".tmp")
+    tmp.write_text(watch_plist_text())
+    os.replace(tmp, agent)
+    launchctl("bootout", f"{watch_domain()}/{WATCH_LABEL}")
+    result = launchctl("bootstrap", watch_domain(), str(agent))
+    if result.returncode != 0 or not watcher_registered():
+        raise Refused(f"launchd did not load the watcher: {(result.stderr or result.stdout).strip() or 'not loaded'}")
+    log("watcher on")
+    print(f"The watcher runs from login on ({WATCH_LABEL}); it checks the light every 30 s and after a wake.")
+
+
+def stop_watcher(mac, dry_run):
+    """Unloads the watcher if it is registered and keeps its file, so an aborted uninstall can load it again;
+    returns (what was done, whether it was stopped)."""
+    if not watch_agent().exists():
+        return "no watcher registered", False
+    if dry_run:
+        return f"would stop the watcher: launchctl bootout {watch_domain()}/{WATCH_LABEL}", False
+    launchctl("bootout", f"{watch_domain()}/{WATCH_LABEL}")
+    if watcher_registered():
+        raise Refused(f"could not stop the watcher {WATCH_LABEL}; nothing removed")
+    return f"stopped the watcher {WATCH_LABEL}", True
+
+
+def start_watcher(mac):
+    """Loads the watcher again after an uninstall that stopped; says whether it is running or off."""
+    try:
+        result = launchctl("bootstrap", watch_domain(), str(watch_agent()))
+        error = (result.stderr or result.stdout).strip() if result.returncode != 0 else None
+    except (OSError, subprocess.SubprocessError) as problem:
+        error = str(problem)
+    if error is None and watcher_registered():
+        return f"The watcher {WATCH_LABEL} is registered again."
+    return (f"The watcher {WATCH_LABEL} is OFF: loading it again failed ({error or 'not loaded'}); "
+            "run `shuteye watcher on`.")
+
+
+def cmd_uninstall(args, state):
+    """Root runs uninstall-helper.sh only as a checked copy (sources.sha256), checked before anything else happens."""
+    refuse_shared_clone(HERE, "nothing removed")  # before anything from the clone runs, the reader's build included
+    mac = this_mac(strict=False)
+    scripts = private_folder("msm-front-light-")
+    try:
+        checked_copies(HERE, scripts, "nothing removed", ["uninstall-helper.sh"])
+        return uninstall(args, state, mac, scripts / "uninstall-helper.sh")
+    finally:
+        shutil.rmtree(scripts, ignore_errors=True)
+
+
+def uninstall(args, state, mac, script):
+    """Order: stop the watcher, put the light back and check it, remove the helper, report what is left."""
+    text, stopped = stop_watcher(mac, args.dry_run)
+    print(text)
+    try:
+        remove_helper(args, state, mac, script)
+    except BaseException as error:  # restore failed, dialog cancelled, Ctrl-C: the helper stays, so does the watcher
+        if not stopped:
+            raise
+        again = start_watcher(mac)
+        if isinstance(error, Refused):
+            raise Refused(f"{error}. {again}")
+        print(again)
+        raise
+    if args.dry_run:
+        print(f"would remove {INSTALLED_READER}, {INSTALLED_CLI} and {watch_agent()}, then report what the light reads")
+        return
+    final = None
+    if reader_path():
+        try:
+            final = read_light()["raw"]
+        except Refused:
+            pass
+    for path in (INSTALLED_READER, INSTALLED_CLI, watch_agent()):
+        if path.is_symlink() or path.exists():
+            path.unlink()
+    update_state(lambda saved: saved.pop("restore", None))
+    left = [str(p) for p in (HELPER_PLIST, HELPER_BIN, HELPER_RECORD) if p.exists()]
+    log(f"uninstall {mac['model']}: light {final}, left {left}")
+    print(f"Front light reads {final or 'unknown (no reader)'}; "
+          + (f"still present: {', '.join(left)}" if left else "nothing of the helper is left")
+          + f". The saved setting stays in {STATE_FILE}.")
+
+
+def remove_helper(args, state, mac, script):
+    """Puts the light back and checks it, then the admin prompt runs `script` (the checked copy of
+    uninstall-helper.sh) to remove the helper. Refused leaves the helper."""
+    if helper_installed():
+        marker = state.get("restore") or {}
+        raw = marker["raw"] if marker.get("model") == mac["model"] and marker.get("key") == mac["key"] \
+            else two(mac["max"])
+        if args.dry_run:
+            print(f"would set {mac['key']} back to {raw} and check it")
+        else:
+            try:
+                by_helper, by_reader = put_back(mac, raw, strict=False)
+                problem = None if by_helper == raw and by_reader in (None, raw) else \
+                    f"the light reads {by_reader or by_helper} after writing {raw}"
+            except Refused as error:
+                problem = str(error)
+            if problem and not args.anyway:
+                raise Refused(f"{problem}; the helper stays so `shuteye restore` can try again "
+                              "(`shuteye uninstall --anyway` removes it regardless)")
+            print(problem or f"the front light reads {raw} again")
+        admin_prompt(script, [],
+                     "ShutEye wants to remove its helper (msm-front-light-helper). The front light stays as it is now.", args.dry_run)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="shuteye", description=__doc__.split("\n")[0])
+    parser.add_argument("--dry-run", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+    status = sub.add_parser("status")
+    status.add_argument("--json", action="store_true")
+    sub.add_parser("on")
+    sub.add_parser("off")
+    dim = sub.add_parser("dim")
+    dim.add_argument("percent", type=int, nargs="?")
+    night = sub.add_parser("night")
+    night.add_argument("switch", choices=["on", "off"])
+    night.add_argument("--from", dest="start")
+    night.add_argument("--to", dest="end")
+    sub.add_parser("apply")
+    watcher = sub.add_parser("watcher")
+    watcher.add_argument("switch", choices=["on", "off"])
+    watch = sub.add_parser("watch")
+    watch.add_argument("--once", action="store_true", help=argparse.SUPPRESS)
+    trial = sub.add_parser("trial")
+    trial.add_argument("--recheck", action="store_true")
+    sub.add_parser("restore")
+    confirm = sub.add_parser("confirm")
+    confirm.add_argument("--remove", action="store_true")
+    sub.add_parser("doctor")
+    install = sub.add_parser("install")
+    install.add_argument("--via-terminal", action="store_true")
+    uninstall = sub.add_parser("uninstall")
+    uninstall.add_argument("--anyway", action="store_true")
+    for name, child in sub.choices.items():
+        child.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    state = load_state()
+    handlers = {"status": cmd_status, "on": cmd_mode, "off": cmd_mode, "dim": cmd_mode, "night": cmd_night,
+                "apply": cmd_apply, "watcher": cmd_watcher, "watch": cmd_watch, "trial": cmd_trial, "restore": cmd_restore,
+                "confirm": cmd_confirm, "doctor": cmd_doctor, "install": cmd_install, "uninstall": cmd_uninstall}
+    try:
+        return handlers[args.command](args, state) or 0
+    except Refused as error:
+        print(f"shuteye: {error}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

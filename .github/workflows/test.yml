@@ -1,0 +1,44 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          xcrun clang --version
+          /usr/bin/python3 --version
+          python3 --version
+      - name: Build the helper and the reader
+        run: ./build.sh "$RUNNER_TEMP/build"
+      - name: Tests (python3)
+        run: python3 -m unittest -v tests/test_msm_front_light.py
+      - name: Tests (/usr/bin/python3)
+        run: /usr/bin/python3 -m unittest tests/test_msm_front_light.py
+
+  install-checks:
+    # A stranger's Mac: this runner's compiler is not the one helper.sha256's reference build was made with.
+    # Runs `shuteye install` up to the admin prompt: the clean checkout, every file against sources.sha256, the
+    # build from the checked copies and the comparison with the reference build. Nothing that needs root or a
+    # listed Mac model runs here.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and the reference build
+        run: |
+          xcrun clang --version
+          xcrun ld -v
+          xcrun --show-sdk-version
+          cat helper.sha256
+      - name: The files match sources.sha256
+        run: shasum -a 256 -c sources.sha256
+      - name: install up to the admin prompt
+        run: python3 -m unittest -v tests.test_msm_front_light.InstallOnThisMac tests.test_msm_front_light.InstallChecks

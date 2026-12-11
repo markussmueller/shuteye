@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The watcher: a per-user LaunchAgent that runs `msm-front-light watch` from login on.
+  `msm-front-light watcher on` fills in the two paths and copies it to ~/Library/LaunchAgents;
+  `msm-front-light watcher off` removes it. It runs as you, never as root.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>msm.front-light-watch</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/python3</string>
+		<string>-I</string>
+		<string>__CLI__</string>
+		<string>watch</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/msm-front-light-watch.log</string>
+</dict>
+</plist>

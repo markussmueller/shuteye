@@ -1,0 +1,25 @@
+# Everything that decides what runs as root needs the maintainer's review: the files root runs or that the helper
+# is built from (sources.sha256 lists them), the two pins, the command line that checks, builds and installs them,
+# the tests that guard all of this, and the CI that runs the tests. See CONTRIBUTING.md and SECURITY.md.
+# A file added to sources.sha256 is added here too; a test fails until it is. GitHub applies the last matching
+# line; the first line makes the maintainer the owner of any file nobody listed yet, a new module included.
+
+*                       @markussmueller
+/msm-front-light        @markussmueller
+/shuteye                @markussmueller
+/sources.sha256         @markussmueller
+/helper.sha256          @markussmueller
+/build.sh               @markussmueller
+/install-helper.sh      @markussmueller
+/uninstall-helper.sh    @markussmueller
+/fake_smc.c             @markussmueller
+/helper.c               @markussmueller
+/read.c                 @markussmueller
+/smc.c                  @markussmueller
+/smc_text.c             @markussmueller
+/models.h               @markussmueller
+/models.inc             @markussmueller
+/smc.h                  @markussmueller
+/version.h              @markussmueller
+/tests/                 @markussmueller
+/.github/               @markussmueller
